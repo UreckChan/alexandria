@@ -112,7 +112,7 @@ Verify:
 
 ```bash
 $ ale --version
-1.6.2
+1.6.3
 ```
 
 One command installs everything (embedding model ~130MB downloaded once, hooks, MCP registration, index):

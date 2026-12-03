@@ -860,8 +860,83 @@ function run(script, payload, timeoutMs) {
   });
 }
 
-// Solo export default: OpenCode registra CADA funci\xF3n exportada como plugin.
-const AlexandriaPlugin = async ({ directory }) => {
+// Pliega una salida grande de shell; devuelve '' si no conviene o falla.
+function fold(output, command, exit, cwd) {
+  if (typeof output !== 'string' || output.length <= 2048) return Promise.resolve('');
+  return new Promise((resolve) => {
+    const child = execFile('node', [CLI, 'run', '--stdin', '--command', command, '--exit', String(exit)], { cwd, timeout: 8000, windowsHide: true, maxBuffer: 1 << 20 }, (_e, stdout) => {
+      const folded = typeof stdout === 'string' ? stdout.trim() : '';
+      resolve(folded && folded.length < output.length ? folded : '');
+    });
+    child.stdin?.end(output);
+  });
+}
+
+// \u2500\u2500 OpenCode 2 \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+async function setup(ctx) {
+  const cwd = ctx.location.directory;
+  const digest = new Map(); // sessionID \u2192 contexto de inicio
+  const turn = new Map(); // sessionID \u2192 contexto del prompt actual
+  const lastPrompt = new Map();
+
+  // V2 no tiene hook de inicio de sesi\xF3n: el digest se pide en el primer prompt.
+  await ctx.session.hook('prompt', async (event) => {
+    try {
+      const id = event.sessionID;
+      const prompt = String(event.prompt?.text ?? '').trim();
+      if (!prompt) return;
+      lastPrompt.set(id, prompt);
+      if (!digest.has(id)) digest.set(id, await run(SCRIPTS.session, { session_id: id, cwd, source: 'startup' }, 15000));
+      turn.set(id, await run(SCRIPTS.prompt, { session_id: id, cwd, prompt }, 8000));
+    } catch {
+      /* Alexandria jam\xE1s rompe la sesi\xF3n */
+    }
+  });
+
+  await ctx.session.hook('context', (event) => {
+    for (const text of [digest.get(event.sessionID), turn.get(event.sessionID)]) {
+      if (text) event.system.push({ type: 'text', text });
+    }
+  });
+
+  await ctx.tool.hook('execute.after', async (event) => {
+    try {
+      if (event.tool !== 'shell' && event.tool !== 'bash') return;
+      const result = event.result;
+      const output = result?.output?.output;
+      const exit = Number(result?.output?.exitCode ?? result?.metadata?.exit ?? 0) || 0;
+      const folded = await fold(output, String(event.input?.command ?? ''), exit, cwd);
+      if (!folded) return;
+      result.output.output = folded;
+      for (const part of result.content ?? []) {
+        if (part?.type === 'text' && part.text === output) part.text = folded;
+      }
+    } catch {
+      /* sin plegado: la salida original sigue intacta */
+    }
+  });
+
+  const abort = new AbortController();
+  void (async () => {
+    for await (const event of ctx.event.subscribe({ signal: abort.signal })) {
+      const sessionID = event.data?.sessionID;
+      // solo las sesiones que pasaron por esta instancia (los eventos son globales)
+      if (event.type !== 'session.execution.succeeded' || !lastPrompt.has(sessionID)) continue;
+      try {
+        const messages = await ctx.session.context({ sessionID });
+        const last = [...messages].reverse().find((m) => m.type === 'assistant' && m.content?.some((c) => c.type === 'text' && c.text));
+        const answer = last?.content.filter((c) => c.type === 'text').map((c) => c.text).join('\\n').trim();
+        if (answer) await run(SCRIPTS.stop, { session_id: sessionID, cwd, prompt: lastPrompt.get(sessionID), last_assistant_message: answer }, 25000);
+      } catch {
+        /* sin captura este turno */
+      }
+    }
+  })().catch(() => {});
+  return () => abort.abort();
+}
+
+// \u2500\u2500 OpenCode 1.x \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+const server = async ({ directory }) => {
   const digest = new Map(); // sessionID \u2192 contexto de inicio
   const turn = new Map(); // sessionID \u2192 contexto del prompt actual
   const lastPrompt = new Map();
@@ -906,16 +981,10 @@ const AlexandriaPlugin = async ({ directory }) => {
     // Aqu\xED s\xED cubre comandos que fallan: OpenCode deja reescribir output.output.
     'tool.execute.after': async (input, output) => {
       try {
-        if (input?.tool !== 'bash' || typeof output?.output !== 'string' || output.output.length <= 2048) return;
-        const command = String(input.args?.command ?? '');
+        if (input?.tool !== 'bash') return;
         const exit = Number(output.metadata?.exit ?? output.metadata?.exitCode ?? 0) || 0;
-        const folded = await new Promise((resolve) => {
-          const child = execFile('node', [CLI, 'run', '--stdin', '--command', command, '--exit', String(exit)], { cwd: directory, timeout: 8000, windowsHide: true, maxBuffer: 1 << 20 }, (_e, stdout) =>
-            resolve(typeof stdout === 'string' ? stdout.trim() : '')
-          );
-          child.stdin?.end(output.output);
-        });
-        if (folded && folded.length < output.output.length) output.output = folded;
+        const folded = await fold(output.output, String(input.args?.command ?? ''), exit, directory);
+        if (folded) output.output = folded;
       } catch {
         /* sin plegado: la salida original sigue intacta */
       }
@@ -930,7 +999,8 @@ const AlexandriaPlugin = async ({ directory }) => {
   };
 };
 
-export default AlexandriaPlugin;
+// Solo export default: OpenCode registra CADA funci\xF3n exportada como plugin.
+export default { id: 'alexandria', setup, server };
 `;
 }
 
